@@ -1,0 +1,260 @@
+package com.shortsguard.app.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+enum class Phase { FREE, WARNED, BLOCKED }
+
+enum class TickResult { NONE, WARN, BLOCK, ENFORCE }
+
+data class DayStat(val label: String, val seconds: Int, val isToday: Boolean)
+
+/** Immutable picture of everything the UI needs, taken at one moment. */
+data class Snapshot(
+    val now: Long,
+    val used: Int,
+    val warned: Boolean,
+    val blockedUntil: Long,
+    val blockedFrom: Long,
+    val totalToday: Int,
+    val blocksToday: Int,
+    val freeSec: Int,
+    val graceSec: Int,
+    val blockMs: Long,
+    val week: List<DayStat>,
+    val lastDetect: String,
+) {
+    val blocked: Boolean get() = blockedUntil > now
+    val blockRemainingMs: Long get() = (blockedUntil - now).coerceAtLeast(0L)
+    val blockTotalMs: Long get() = (blockedUntil - blockedFrom).coerceAtLeast(1L)
+
+    val phase: Phase
+        get() = when {
+            blocked -> Phase.BLOCKED
+            warned || used >= freeSec -> Phase.WARNED
+            else -> Phase.FREE
+        }
+
+    val weekAvgSec: Int
+        get() = if (week.isEmpty()) 0 else week.sumOf { it.seconds } / week.size
+}
+
+/**
+ * All persistent state + the rules of the game.
+ *
+ * Rules (defaults, all adjustable in Settings):
+ *  1. Every day from 00:00 you get [freeSec] (5 min) of short-video time.
+ *  2. When it is used up you get a buzzing "Are you sure?" notification.
+ *  3. After [graceSec] (10 more minutes) of scrolling, short videos are blocked for [blockMs] (2.5 h).
+ *  4. When the block ends a fresh round starts. At 00:00 everything resets.
+ */
+class GuardStore private constructor(context: Context) {
+
+    private val sp: SharedPreferences =
+        context.applicationContext.getSharedPreferences("guard", Context.MODE_PRIVATE)
+
+    companion object {
+        @Volatile
+        private var instance: GuardStore? = null
+
+        fun get(context: Context): GuardStore =
+            instance ?: synchronized(this) {
+                instance ?: GuardStore(context).also { instance = it }
+            }
+    }
+
+    // ---------- settings ----------
+
+    var freeMin: Int
+        get() = sp.getInt("free_min", 5)
+        set(v) = sp.edit().putInt("free_min", v).apply()
+
+    var graceMin: Int
+        get() = sp.getInt("grace_min", 10)
+        set(v) = sp.edit().putInt("grace_min", v).apply()
+
+    /** Block length in minutes (default 150 = 2.5 hours). */
+    var blockMin: Int
+        get() = sp.getInt("block_min", 150)
+        set(v) = sp.edit().putInt("block_min", v).apply()
+
+    /** Strict mode: once blocked, stay blocked until midnight. */
+    var strict: Boolean
+        get() = sp.getBoolean("strict", false)
+        set(v) = sp.edit().putBoolean("strict", v).apply()
+
+    var vibrate: Boolean
+        get() = sp.getBoolean("vibrate", true)
+        set(v) = sp.edit().putBoolean("vibrate", v).apply()
+
+    /** Demo timers make testing quick: 20 s free, 30 s grace, 2 min block. */
+    var demo: Boolean
+        get() = sp.getBoolean("demo", false)
+        set(v) = sp.edit().putBoolean("demo", v).apply()
+
+    val freeSec: Int get() = if (demo) 20 else freeMin * 60
+    val graceSec: Int get() = if (demo) 30 else graceMin * 60
+    val blockMs: Long get() = if (demo) 2 * 60_000L else blockMin * 60_000L
+
+    fun isAppEnabled(appId: String): Boolean = sp.getBoolean("app_$appId", true)
+
+    fun setAppEnabled(appId: String, enabled: Boolean) {
+        sp.edit().putBoolean("app_$appId", enabled).apply()
+    }
+
+    var lastDetect: String
+        get() = sp.getString("last_detect", "") ?: ""
+        set(v) = sp.edit().putString("last_detect", v).apply()
+
+    // ---------- day / round bookkeeping ----------
+
+    private fun dayKey(millis: Long): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis))
+
+    private fun nextMidnight(now: Long): Long {
+        val cal = Calendar.getInstance()
+        cal.timeInMillis = now
+        cal.add(Calendar.DAY_OF_YEAR, 1)
+        cal.set(Calendar.HOUR_OF_DAY, 0)
+        cal.set(Calendar.MINUTE, 0)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
+    }
+
+    /** New day => wipe everything. Block expired => start a fresh round. */
+    fun rollIfNeeded(now: Long = System.currentTimeMillis()) {
+        val today = dayKey(now)
+        val e = sp.edit()
+        var changed = false
+        if (sp.getString("day", "") != today) {
+            e.putString("day", today)
+                .putInt("used", 0)
+                .putBoolean("warned", false)
+                .putLong("blocked_until", 0L)
+                .putLong("blocked_from", 0L)
+                .putInt("total_today", 0)
+                .putInt("blocks_today", 0)
+            changed = true
+        } else {
+            val until = sp.getLong("blocked_until", 0L)
+            if (until != 0L && now >= until) {
+                e.putLong("blocked_until", 0L)
+                    .putInt("used", 0)
+                    .putBoolean("warned", false)
+                changed = true
+            }
+        }
+        if (changed) e.apply()
+    }
+
+    fun isBlockedNow(now: Long = System.currentTimeMillis()): Boolean {
+        rollIfNeeded(now)
+        return sp.getLong("blocked_until", 0L) > now
+    }
+
+    // ---------- the heartbeat: called once per second of short-video time ----------
+
+    fun tickSecond(now: Long = System.currentTimeMillis()): TickResult {
+        rollIfNeeded(now)
+        if (sp.getLong("blocked_until", 0L) > now) return TickResult.ENFORCE
+
+        val used = sp.getInt("used", 0) + 1
+        val total = sp.getInt("total_today", 0) + 1
+        val warned = sp.getBoolean("warned", false)
+        val e = sp.edit().putInt("used", used).putInt("total_today", total)
+        var result = TickResult.NONE
+
+        if (used >= freeSec + graceSec) {
+            val until = if (strict) nextMidnight(now) else now + blockMs
+            e.putLong("blocked_until", until)
+                .putLong("blocked_from", now)
+                .putBoolean("warned", true)
+                .putInt("blocks_today", sp.getInt("blocks_today", 0) + 1)
+            result = TickResult.BLOCK
+        } else if (!warned && used >= freeSec) {
+            e.putBoolean("warned", true)
+            result = TickResult.WARN
+        }
+
+        val hist = readHistory()
+        hist[dayKey(now)] = total
+        writeHistory(e, hist)
+        e.apply()
+        return result
+    }
+
+    // ---------- history ----------
+
+    private fun readHistory(): MutableMap<String, Int> {
+        val map = LinkedHashMap<String, Int>()
+        val raw = sp.getString("history", "") ?: ""
+        for (part in raw.split(';')) {
+            val kv = part.split('=')
+            if (kv.size == 2) {
+                val v = kv[1].toIntOrNull()
+                if (v != null) map[kv[0]] = v
+            }
+        }
+        return map
+    }
+
+    private fun writeHistory(e: SharedPreferences.Editor, map: Map<String, Int>) {
+        val keep = map.entries.sortedByDescending { it.key }.take(30)
+        e.putString("history", keep.joinToString(";") { "${it.key}=${it.value}" })
+    }
+
+    // ---------- snapshot for the UI ----------
+
+    fun snapshot(now: Long = System.currentTimeMillis()): Snapshot {
+        rollIfNeeded(now)
+        val hist = readHistory()
+        val total = sp.getInt("total_today", 0)
+        val labelFmt = SimpleDateFormat("EEE", Locale.getDefault())
+        val week = (6 downTo 0).map { back ->
+            val cal = Calendar.getInstance()
+            cal.timeInMillis = now
+            cal.add(Calendar.DAY_OF_YEAR, -back)
+            val key = dayKey(cal.timeInMillis)
+            DayStat(
+                label = labelFmt.format(cal.time),
+                seconds = if (back == 0) total else (hist[key] ?: 0),
+                isToday = back == 0,
+            )
+        }
+        return Snapshot(
+            now = now,
+            used = sp.getInt("used", 0),
+            warned = sp.getBoolean("warned", false),
+            blockedUntil = sp.getLong("blocked_until", 0L),
+            blockedFrom = sp.getLong("blocked_from", 0L),
+            totalToday = total,
+            blocksToday = sp.getInt("blocks_today", 0),
+            freeSec = freeSec,
+            graceSec = graceSec,
+            blockMs = blockMs,
+            week = week,
+            lastDetect = lastDetect,
+        )
+    }
+
+    /** Handy while testing. */
+    fun resetToday(now: Long = System.currentTimeMillis()) {
+        val hist = readHistory()
+        hist[dayKey(now)] = 0
+        val e = sp.edit()
+            .putString("day", dayKey(now))
+            .putInt("used", 0)
+            .putBoolean("warned", false)
+            .putLong("blocked_until", 0L)
+            .putLong("blocked_from", 0L)
+            .putInt("total_today", 0)
+            .putInt("blocks_today", 0)
+        writeHistory(e, hist)
+        e.apply()
+    }
+}
